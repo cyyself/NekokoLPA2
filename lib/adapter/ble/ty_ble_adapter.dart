@@ -53,21 +53,22 @@ class TYBLEAdapter extends BaseAdapter implements BleAdapter {
   /// overall deadline, so its long, expected silence is not read as a loss.
   bool _skipIdleForNextApdu = false;
 
-  /// One-shot: fired by [_transmitPayload] the moment the next APDU's write
-  /// completes -- i.e. once the card holds every byte -- but before the long
-  /// commit-reply wait. The install driver sets it on the final STORE DATA so
-  /// the UI can show success as soon as the card has the whole profile, then
-  /// confirm the install result in the background. ty_ble (oesim) only.
-  void Function()? _onNextApduWritten;
+  /// One-shot overall deadline for the next slow APDU's response wait. The card
+  /// never sends a *direct* reply to the final install STORE DATA (it commits to
+  /// flash and queues the result as a notification instead), so the install
+  /// driver sets a short window here and then polls the install notification --
+  /// far better than sitting out a long fixed deadline for a reply that never
+  /// comes. Null falls back to the historical generous default.
+  Duration? _slowApduDeadline;
 
   /// Marks the next APDU as one whose reply is expected to be slow (the profile
   /// install-commit), so [_waitForResponse] waits patiently rather than
-  /// fast-failing it. [onWritten], if given, fires as soon as that APDU's write
-  /// is acknowledged (the card now holds every byte) and before its slow reply
-  /// arrives. Both are consumed by the next transmit / response wait.
-  void expectSlowApdu({void Function()? onWritten}) {
+  /// fast-failing it. [deadline], if given, caps that patient wait (the final
+  /// install STORE DATA gets no direct reply, so a short cap lets the driver
+  /// move on to notification polling). Consumed by the next response wait.
+  void expectSlowApdu({Duration? deadline}) {
     _skipIdleForNextApdu = true;
-    _onNextApduWritten = onWritten;
+    _slowApduDeadline = deadline;
   }
 
   @override
@@ -247,11 +248,6 @@ class TYBLEAdapter extends BaseAdapter implements BleAdapter {
       );
     }
 
-    // Consume the one-shot optimistic-write callback for THIS apdu; it fires
-    // only after the write below succeeds (the card then holds every byte).
-    final onWritten = _onNextApduWritten;
-    _onNextApduWritten = null;
-
     _decoder.clear();
     _responseQueue.clear();
     final request = TYBLEProtocol.frame(payload);
@@ -278,17 +274,6 @@ class TYBLEAdapter extends BaseAdapter implements BleAdapter {
       );
     }
 
-    // The write is acknowledged: the card now holds the whole payload. For the
-    // final install STORE DATA this is the cue to show success optimistically,
-    // ahead of the tens-of-seconds commit reply we are about to wait for.
-    if (onWritten != null) {
-      try {
-        onWritten();
-      } catch (error) {
-        _log.warning('TY BLE onWritten callback threw during $label: $error');
-      }
-    }
-
     return await _waitForResponse(timeout, label);
   }
 
@@ -297,8 +282,13 @@ class TYBLEAdapter extends BaseAdapter implements BleAdapter {
     // that APDU skips the idle check and gets a generous overall deadline.
     final slow = _skipIdleForNextApdu;
     _skipIdleForNextApdu = false;
-    final overall = slow && timeout < const Duration(seconds: 90)
-        ? const Duration(seconds: 90)
+    final slowDeadline = _slowApduDeadline;
+    _slowApduDeadline = null;
+    final overall = slow
+        ? (slowDeadline ??
+              (timeout < const Duration(seconds: 90)
+                  ? const Duration(seconds: 90)
+                  : timeout))
         : timeout;
     final overallDeadline = DateTime.now().add(overall);
     _lastInboundAt = DateTime.now();

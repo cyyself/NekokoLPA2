@@ -1774,7 +1774,6 @@ class ProfileManager {
     Channel? useChannel,
     void Function(int sent, int total)? onProgress,
     void Function(String message)? onStatusMessage,
-    void Function()? onFullProfileSent,
   }) async {
     return _runOnChannel(useChannel, (channel) async {
       final segments = _decomposeBpp(bpp);
@@ -1830,12 +1829,18 @@ class ProfileManager {
                 ? channel.adapter as TYBLEAdapter
                 : null;
             if (isFinalInstallApdu) {
-              // The eUICC withholds this reply for tens of seconds while it
-              // commits the profile to flash; tell the ty_ble transport to wait
-              // patiently instead of fast-failing it as a dropped response, and
-              // to signal optimistic completion the instant the card has the
-              // whole profile (write acked) so the UI need not block on commit.
-              tyBle?.expectSlowApdu(onWritten: onFullProfileSent);
+              // The eUICC returns NO direct reply to this final STORE DATA: it
+              // commits the profile to flash and queues the
+              // ProfileInstallationResult as a notification. Measured on the
+              // OESIM-BT card the card stays silent until it is done (well under
+              // this window -- the first poll below found the result in ~0.6 s),
+              // so waiting for a direct response is always a timeout. Give it a
+              // short uninterrupted window to commit, then fall through to
+              // notification polling, which confirms the REAL install result the
+              // moment it is ready instead of sitting out a long fixed deadline.
+              tyBle?.expectSlowApdu(
+                deadline: const Duration(seconds: 8),
+              );
             }
             Uint8List response;
             try {
@@ -1868,31 +1873,57 @@ class ProfileManager {
                 );
                 response = Uint8List.fromList([0x90, 0x00]);
               } else if (isFinalInstallApdu && transient) {
-                // The final STORE DATA triggers the install; its write already
-                // reached the eUICC, so the profile is installed even when the
-                // reply is dropped. Re-downloading an already-installed profile
-                // fails at the SM-DP+ (the matching id is spent), so recover the
-                // ProfileInstallationResult from the eUICC's own notification.
+                // Expected path for ty_ble: the final STORE DATA's write already
+                // reached the eUICC (the profile is committing), and the card
+                // returns no direct reply -- it queues the
+                // ProfileInstallationResult as a notification. So poll the card
+                // for that notification and finish the instant it is ready,
+                // rather than re-downloading (the matching id is spent, so a
+                // re-download would fail at the SM-DP+) or waiting a fixed
+                // deadline. The first successful poll is the true commit time.
                 _log.warning(
-                  "Final install APDU response lost (${e.code}); recovering the "
-                  "install result from the card instead of re-downloading.",
+                  "Final install STORE DATA returned no direct reply (${e.code}); "
+                  "the card is committing -- polling for the install result.",
                 );
                 onProgress?.call(totalSize, totalSize);
-                // The eUICC may still be committing, so poll briefly for the
-                // install notification rather than giving up on the first read.
+                final pollStart = DateTime.now();
+                final pollDeadline = pollStart.add(
+                  const Duration(seconds: 120),
+                );
                 PendingNotification? notif;
-                for (var tries = 0; tries < 4; tries++) {
+                var attempt = 0;
+                while (DateTime.now().isBefore(pollDeadline)) {
+                  attempt++;
                   try {
                     notif = await getLatestInstallNotification(
                       useChannel: channel,
                     );
+                  } on AppException catch (pollErr) {
+                    notif = null;
+                    if (pollErr.code ==
+                        AppErrorCode.ERROR_BLUETOOTH_NOT_CONNECTED) {
+                      // The link is genuinely down -- polling cannot recover it
+                      // without a reconnect, so stop and let the download layer
+                      // decide. (A mid-install reconnect+re-auth would go here.)
+                      _log.warning(
+                        "Link down while polling for the install result after "
+                        "$attempt attempt(s); aborting the poll.",
+                      );
+                      rethrow;
+                    }
+                    // TIMEOUT / card-busy: still committing, keep polling.
                   } catch (_) {
-                    notif = null; // card still busy committing; retry shortly
+                    notif = null; // transient decode/read hiccup; retry shortly
                   }
-                  if (notif != null) break;
-                  if (tries < 3) {
-                    await Future<void>.delayed(const Duration(seconds: 2));
+                  if (notif != null) {
+                    _log.info(
+                      "Install result ready after "
+                      "${DateTime.now().difference(pollStart).inMilliseconds} ms "
+                      "($attempt poll attempt(s)) -- true commit time.",
+                    );
+                    break;
                   }
+                  await Future<void>.delayed(const Duration(seconds: 2));
                 }
                 final errorResult = notif
                     ?.profileInstallationResult
@@ -1910,8 +1941,8 @@ class ProfileManager {
                   // Installed; the caller reads the result from the notification.
                   return;
                 }
-                // No install notification: the install did not complete, so it
-                // is safe to let the download layer retry from scratch.
+                // No install notification within the cap: the install did not
+                // complete, so it is safe to let the download layer retry.
                 rethrow;
               } else {
                 rethrow;

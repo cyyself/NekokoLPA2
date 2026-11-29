@@ -74,12 +74,6 @@ class _DownloadProfilePageState extends State<DownloadProfilePage> {
   bool _isInternalUpdating = false;
   bool _isLoading = false;
   bool _isFinished = false;
-  // ty_ble (oesim) only: the success screen is shown optimistically the instant
-  // the card has the whole profile (final write acked), while the install
-  // result + sizes are still being confirmed in the background. True during
-  // that window; gates the success-screen action buttons until the card is
-  // genuinely free.
-  bool _finalizing = false;
   String? _statusMessage;
   String? _error;
   StoreMetadataRequest? _metadata;
@@ -768,7 +762,6 @@ class _DownloadProfilePageState extends State<DownloadProfilePage> {
 
     setState(() {
       _isLoading = true;
-      _finalizing = false;
       _error = null;
       _statusMessage = AppLocalizations.of(context)!.preparingDownload;
     });
@@ -804,7 +797,6 @@ class _DownloadProfilePageState extends State<DownloadProfilePage> {
               // Drop any optimistic success a prior attempt may have shown: a
               // retry re-runs the whole install, so restore the progress UI.
               _isFinished = false;
-              _finalizing = false;
               _isLoading = true;
               _statusMessage =
                   AppLocalizations.of(context)!.connectingToEuicc;
@@ -975,21 +967,6 @@ class _DownloadProfilePageState extends State<DownloadProfilePage> {
                  _statusMessage = msg;
                });
              }
-          },
-          // ty_ble (oesim) only: fires the instant the card has received the
-          // whole profile (final write acked), before the ~tens-of-seconds
-          // commit. Show success now; the awaited call keeps running to confirm
-          // the install result and fetch sizes, and surfaces a real failure if
-          // one appears. The official 0esim app feels instant for the same
-          // reason -- it does not block the UI on the commit reply.
-          onFullProfileSent: () {
-            if (!mounted) return;
-            setState(() {
-              _progress = 1.0;
-              _isLoading = false;
-              _isFinished = true;
-              _finalizing = true;
-            });
           },
         );
 
@@ -1162,12 +1139,10 @@ class _DownloadProfilePageState extends State<DownloadProfilePage> {
 
         if (mounted) {
           setState(() {
+             // The install result is confirmed and sizes are read, so show the
+             // success screen now (not before).
              _isLoading = false;
              _isFinished = true;
-             // Background confirm done: the card is free and sizes are known, so
-             // re-enable the success-screen actions gated during the optimistic
-             // window.
-             _finalizing = false;
              _statusMessage = AppLocalizations.of(context)!.profileInstalledSuccessfully;
           });
         }
@@ -2097,25 +2072,16 @@ class _DownloadProfilePageState extends State<DownloadProfilePage> {
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
                       FilledButton.icon(
-                        // While finalizing (card still committing / sizes not yet
-                        // read), the card cannot take another APDU, so keep the
-                        // action disabled and show it is wrapping up.
-                        onPressed: _finalizing
-                            ? null
-                            : (_isHalDownload ? () => Navigator.pop(context, true) : _handleEnable),
-                        icon: _finalizing
-                            ? SizedBox(
-                                width: 18,
-                                height: 18,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
-                                  color: theme.colorScheme.onPrimary,
-                                ),
-                              )
-                            : const Icon(Icons.flash_on),
-                        label: Text(_finalizing
-                            ? AppLocalizations.of(context)!.finalizing
-                            : (_isHalDownload ? AppLocalizations.of(context)!.seHalReturnToEnable : AppLocalizations.of(context)!.enableProfileNow)),
+                        // The success screen is shown only after the install is
+                        // confirmed and sizes are read, so the actions are
+                        // always live here.
+                        onPressed: _isHalDownload
+                            ? () => Navigator.pop(context, true)
+                            : _handleEnable,
+                        icon: const Icon(Icons.flash_on),
+                        label: Text(_isHalDownload
+                            ? AppLocalizations.of(context)!.seHalReturnToEnable
+                            : AppLocalizations.of(context)!.enableProfileNow),
                         style: FilledButton.styleFrom(
                           backgroundColor: theme.colorScheme.primary,
                           foregroundColor: theme.colorScheme.onPrimary,
@@ -2124,7 +2090,7 @@ class _DownloadProfilePageState extends State<DownloadProfilePage> {
                       ),
                       const SizedBox(height: 12),
                       FilledButton.icon(
-                        onPressed: _finalizing ? null : _handleRename,
+                        onPressed: _handleRename,
                         icon: const Icon(Icons.edit_outlined),
                         label: Text(AppLocalizations.of(context)!.renameProfile),
                         style: FilledButton.styleFrom(
