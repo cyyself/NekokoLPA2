@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import '../utils/profile_tag_utils.dart';
 import '../adapter/euicc_adapter.dart';
+import '../adapter/ble/ty_ble_adapter.dart';
 import '../adapter/se_hal_adapter.dart';
 import '../adapter/se_hal_host.dart';
 import '../adapter/omapi/omapi_safety.dart';
@@ -1773,6 +1774,7 @@ class ProfileManager {
     Channel? useChannel,
     void Function(int sent, int total)? onProgress,
     void Function(String message)? onStatusMessage,
+    void Function()? onFullProfileSent,
   }) async {
     return _runOnChannel(useChannel, (channel) async {
       final segments = _decomposeBpp(bpp);
@@ -1822,14 +1824,99 @@ class ProfileManager {
 
             // Send chunk RAW without any extra wrapping.
             // The segments from _decomposeBpp already have the necessary tags (BF36, 87, 88, etc.)
-            final response = await _transmitApdu(
-              channel,
-              0x80,
-              0xE2,
-              p1,
-              p2,
-              chunk,
-            );
+            final isFinalInstallApdu =
+                (i == segments.length - 1) && isLastBlockOfSegment;
+            final tyBle = channel.adapter is TYBLEAdapter
+                ? channel.adapter as TYBLEAdapter
+                : null;
+            if (isFinalInstallApdu) {
+              // The eUICC withholds this reply for tens of seconds while it
+              // commits the profile to flash; tell the ty_ble transport to wait
+              // patiently instead of fast-failing it as a dropped response, and
+              // to signal optimistic completion the instant the card has the
+              // whole profile (write acked) so the UI need not block on commit.
+              tyBle?.expectSlowApdu(onWritten: onFullProfileSent);
+            }
+            Uint8List response;
+            try {
+              response = await _transmitApdu(
+                channel,
+                0x80,
+                0xE2,
+                p1,
+                p2,
+                chunk,
+              );
+            } on AppException catch (e) {
+              final transient =
+                  e.code == AppErrorCode.ERROR_BLUETOOTH_TIMEOUT ||
+                  e.code == AppErrorCode.ERROR_BLUETOOTH_NOT_CONNECTED;
+              if (!isFinalInstallApdu &&
+                  tyBle != null &&
+                  e.code == AppErrorCode.ERROR_BLUETOOTH_TIMEOUT) {
+                // SMOOTH PATH (ty_ble only): a response idle-timeout means the
+                // chunk write was acknowledged (writes complete before we wait)
+                // but the card's reply notification was dropped over BLE.
+                // Intermediate BPP STORE DATA always answer 9000 and the card
+                // has already advanced its block sequence, so assume success and
+                // continue. Resending the block yields 6A86 and re-downloading
+                // the whole BPP is needless -- the official app likewise does
+                // not re-download on a dropped reply.
+                _log.warning(
+                  "Intermediate STORE DATA reply dropped (${e.code}); write was "
+                  "acknowledged, assuming 9000 and continuing.",
+                );
+                response = Uint8List.fromList([0x90, 0x00]);
+              } else if (isFinalInstallApdu && transient) {
+                // The final STORE DATA triggers the install; its write already
+                // reached the eUICC, so the profile is installed even when the
+                // reply is dropped. Re-downloading an already-installed profile
+                // fails at the SM-DP+ (the matching id is spent), so recover the
+                // ProfileInstallationResult from the eUICC's own notification.
+                _log.warning(
+                  "Final install APDU response lost (${e.code}); recovering the "
+                  "install result from the card instead of re-downloading.",
+                );
+                onProgress?.call(totalSize, totalSize);
+                // The eUICC may still be committing, so poll briefly for the
+                // install notification rather than giving up on the first read.
+                PendingNotification? notif;
+                for (var tries = 0; tries < 4; tries++) {
+                  try {
+                    notif = await getLatestInstallNotification(
+                      useChannel: channel,
+                    );
+                  } catch (_) {
+                    notif = null; // card still busy committing; retry shortly
+                  }
+                  if (notif != null) break;
+                  if (tries < 3) {
+                    await Future<void>.delayed(const Duration(seconds: 2));
+                  }
+                }
+                final errorResult = notif
+                    ?.profileInstallationResult
+                    ?.profileInstallationResultData
+                    ?.finalResult
+                    ?.errorResult;
+                if (errorResult != null) {
+                  throw InstallationException(
+                    "Installation Failed: "
+                    "${errorResult.errorReason?.name ?? 'Unknown Reason'}",
+                    notification: notif,
+                  );
+                }
+                if (notif != null) {
+                  // Installed; the caller reads the result from the notification.
+                  return;
+                }
+                // No install notification: the install did not complete, so it
+                // is safe to let the download layer retry from scratch.
+                rethrow;
+              } else {
+                rethrow;
+              }
+            }
 
             _checkSwAndGetData(response);
 

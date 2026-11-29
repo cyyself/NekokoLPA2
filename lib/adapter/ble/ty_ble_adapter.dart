@@ -37,6 +37,39 @@ class TYBLEAdapter extends BaseAdapter implements BleAdapter {
   bool _connected = false;
   bool _authenticated = false;
 
+  /// Reset on every inbound notification. Drives a short inter-notification
+  /// idle timeout so a dropped response (the link stays up but the card's reply
+  /// never arrives) fails fast instead of waiting the whole overall deadline.
+  DateTime _lastInboundAt = DateTime.now();
+
+  /// Short window with no inbound data that marks a response as lost. During a
+  /// BPP install, segment replies arrive ~1s apart, so this never trips on a
+  /// healthy transfer -- only on a genuinely dropped notification.
+  static const Duration _responseIdleWindow = Duration(seconds: 6);
+
+  /// One-shot: set by the install driver before the final install STORE DATA,
+  /// whose reply the eUICC withholds for tens of seconds while it commits the
+  /// profile to flash. That APDU skips the idle check and gets a generous
+  /// overall deadline, so its long, expected silence is not read as a loss.
+  bool _skipIdleForNextApdu = false;
+
+  /// One-shot: fired by [_transmitPayload] the moment the next APDU's write
+  /// completes -- i.e. once the card holds every byte -- but before the long
+  /// commit-reply wait. The install driver sets it on the final STORE DATA so
+  /// the UI can show success as soon as the card has the whole profile, then
+  /// confirm the install result in the background. ty_ble (oesim) only.
+  void Function()? _onNextApduWritten;
+
+  /// Marks the next APDU as one whose reply is expected to be slow (the profile
+  /// install-commit), so [_waitForResponse] waits patiently rather than
+  /// fast-failing it. [onWritten], if given, fires as soon as that APDU's write
+  /// is acknowledged (the card now holds every byte) and before its slow reply
+  /// arrives. Both are consumed by the next transmit / response wait.
+  void expectSlowApdu({void Function()? onWritten}) {
+    _skipIdleForNextApdu = true;
+    _onNextApduWritten = onWritten;
+  }
+
   @override
   Stream<EuiccPortState> get stateStream => _stateController.stream;
 
@@ -174,7 +207,7 @@ class TYBLEAdapter extends BaseAdapter implements BleAdapter {
       }
       return await _transmitPayload(
         apdu,
-        timeout: const Duration(seconds: 100),
+        timeout: const Duration(seconds: 45),
         label: 'APDU',
       );
     });
@@ -185,6 +218,7 @@ class TYBLEAdapter extends BaseAdapter implements BleAdapter {
       openLogicalChannel(aids: aids);
 
   void _handleNotification(List<int> value) {
+    _lastInboundAt = DateTime.now();
     for (final frame in _decoder.add(value)) {
       _responseQueue.add(frame);
       _log.fine('TY BLE RX: ${HexUtils.bytesToHex(frame)}');
@@ -213,6 +247,11 @@ class TYBLEAdapter extends BaseAdapter implements BleAdapter {
       );
     }
 
+    // Consume the one-shot optimistic-write callback for THIS apdu; it fires
+    // only after the write below succeeds (the card then holds every byte).
+    final onWritten = _onNextApduWritten;
+    _onNextApduWritten = null;
+
     _decoder.clear();
     _responseQueue.clear();
     final request = TYBLEProtocol.frame(payload);
@@ -239,11 +278,30 @@ class TYBLEAdapter extends BaseAdapter implements BleAdapter {
       );
     }
 
+    // The write is acknowledged: the card now holds the whole payload. For the
+    // final install STORE DATA this is the cue to show success optimistically,
+    // ahead of the tens-of-seconds commit reply we are about to wait for.
+    if (onWritten != null) {
+      try {
+        onWritten();
+      } catch (error) {
+        _log.warning('TY BLE onWritten callback threw during $label: $error');
+      }
+    }
+
     return await _waitForResponse(timeout, label);
   }
 
   Future<Uint8List> _waitForResponse(Duration timeout, String label) async {
-    final deadline = DateTime.now().add(timeout);
+    // One-shot: the install-commit's reply is withheld for tens of seconds, so
+    // that APDU skips the idle check and gets a generous overall deadline.
+    final slow = _skipIdleForNextApdu;
+    _skipIdleForNextApdu = false;
+    final overall = slow && timeout < const Duration(seconds: 90)
+        ? const Duration(seconds: 90)
+        : timeout;
+    final overallDeadline = DateTime.now().add(overall);
+    _lastInboundAt = DateTime.now();
     while (true) {
       if (_responseQueue.isNotEmpty) return _responseQueue.removeAt(0);
       if (!_connected) {
@@ -253,22 +311,34 @@ class TYBLEAdapter extends BaseAdapter implements BleAdapter {
         );
       }
 
-      final remaining = deadline.difference(DateTime.now());
-      if (remaining <= Duration.zero) {
+      final now = DateTime.now();
+      if (!now.isBefore(overallDeadline)) {
         throw AppException(
           AppErrorCode.ERROR_BLUETOOTH_TIMEOUT,
           message: 'TY BLE timed out during $label',
         );
       }
 
+      var waitSlice = overallDeadline.difference(now);
+      if (!slow) {
+        // Fast-fail a dropped response: nothing inbound for the idle window
+        // while the link is up means the reply was lost.
+        final idleDeadline = _lastInboundAt.add(_responseIdleWindow);
+        if (!now.isBefore(idleDeadline)) {
+          throw AppException(
+            AppErrorCode.ERROR_BLUETOOTH_TIMEOUT,
+            message: 'TY BLE response idle timeout during $label',
+          );
+        }
+        final idleRemaining = idleDeadline.difference(now);
+        if (idleRemaining < waitSlice) waitSlice = idleRemaining;
+      }
+
       _responseSignal = Completer<void>();
       try {
-        await _responseSignal!.future.timeout(remaining);
+        await _responseSignal!.future.timeout(waitSlice);
       } on TimeoutException {
-        throw AppException(
-          AppErrorCode.ERROR_BLUETOOTH_TIMEOUT,
-          message: 'TY BLE timed out during $label',
-        );
+        // A deadline slice elapsed; the loop re-checks idle/overall above.
       } finally {
         _responseSignal = null;
       }
